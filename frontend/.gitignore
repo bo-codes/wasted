@@ -1,0 +1,3 @@
+# Never share secrets
+backend/.env
+frontend/.env.local
