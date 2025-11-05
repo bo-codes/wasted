@@ -4,7 +4,6 @@ import React, { useEffect, useMemo, useState } from "react";
 import { usePlaidLink } from "react-plaid-link";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-const LS_KEY = "simple_budget_budgets_v1"; // budgets keyed by category CODE
 
 type RangeKey = "7d" | "14d" | "30d" | "mtd";
 type Row = { code: string; name: string; spent: number; count: number };
@@ -14,15 +13,14 @@ type Bundle = {
   ranges: {
     [K in RangeKey]: {
       total_spent: number;
-      rows: Row[]; // rows use code + pretty name
+      rows: Row[];
       categories: Record<string, Txn[]>;
     };
   };
   meta: { count: number; window_start: string; window_end: string };
 };
 
-type BudgetMap = Record<string, number>; // KEY = category CODE (e.g., 'RENT_AND_UTILITIES')
-
+type BudgetMap = Record<string, number>;
 type PfcPrimary = { code: string; name: string };
 
 export default function BudgetPage() {
@@ -37,10 +35,13 @@ export default function BudgetPage() {
   const [budgets, setBudgets] = useState<BudgetMap>({});
   const [allCategories, setAllCategories] = useState<PfcPrimary[]>([]);
   const [loadingCategories, setLoadingCategories] = useState(false);
+  const [loadingBudgets, setLoadingBudgets] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const [showModal, setShowModal] = useState(false);
   const [draftBudgets, setDraftBudgets] = useState<Record<string, string>>({}); // keyed by CODE
 
+  // bootstrap: link token, connection, PFC categories, budgets, bundle
   useEffect(() => {
     (async () => {
       const lt = await fetch(`${API}/create_link_token`, {
@@ -52,15 +53,6 @@ export default function BudgetPage() {
       const isConnected = !!status.connected;
       setConnected(isConnected);
 
-      const saved = localStorage.getItem(LS_KEY);
-      if (saved) {
-        try {
-          setBudgets(JSON.parse(saved));
-        } catch {
-          setBudgets({});
-        }
-      }
-
       setLoadingCategories(true);
       try {
         const cats = await fetch(`${API}/categories/pfc?level=primary`).then(
@@ -71,9 +63,21 @@ export default function BudgetPage() {
         setLoadingCategories(false);
       }
 
+      await reloadBudgets();
+
       if (isConnected) await preloadBundle();
     })();
   }, []);
+
+  const reloadBudgets = async () => {
+    setLoadingBudgets(true);
+    try {
+      const out = await fetch(`${API}/budgets`).then((r) => r.json());
+      setBudgets(out.budgets || {});
+    } finally {
+      setLoadingBudgets(false);
+    }
+  };
 
   const { open, ready } = usePlaidLink({
     token: linkToken!,
@@ -108,6 +112,11 @@ export default function BudgetPage() {
     return m;
   }, [mtdRows]);
 
+  const budgetedCategories: PfcPrimary[] = useMemo(
+    () => allCategories.filter((c) => typeof budgets[c.code] === "number"),
+    [allCategories, budgets]
+  );
+
   const totals = useMemo(() => {
     const spent = allCategories.reduce(
       (acc, c) => acc + (mtdRowMap[c.code]?.spent || 0),
@@ -121,11 +130,6 @@ export default function BudgetPage() {
     return { spent, budget, variance };
   }, [allCategories, mtdRowMap, budgets]);
 
-  const budgetedCategories: PfcPrimary[] = useMemo(
-    () => allCategories.filter((c) => typeof budgets[c.code] === "number"),
-    [allCategories, budgets]
-  );
-
   const chartData = useMemo(() => {
     const data = budgetedCategories.map((c) => ({
       category: c.name,
@@ -137,6 +141,7 @@ export default function BudgetPage() {
     return data;
   }, [budgetedCategories, budgets, mtdRowMap]);
 
+  // ---------- Save budgets (server-side) ----------
   const openBudgetModal = () => {
     const next: Record<string, string> = {};
     allCategories.forEach((c) => {
@@ -147,7 +152,8 @@ export default function BudgetPage() {
     setShowModal(true);
   };
 
-  const saveBudgets = () => {
+  const saveBudgets = async () => {
+    // Build map of numeric budgets
     const out: BudgetMap = {};
     Object.entries(draftBudgets).forEach(([code, str]) => {
       const trimmed = (str ?? "").trim();
@@ -156,123 +162,77 @@ export default function BudgetPage() {
         if (!isNaN(val) && val >= 0) out[code] = val;
       }
     });
-    setBudgets(out);
-    localStorage.setItem(LS_KEY, JSON.stringify(out));
-    setShowModal(false);
+    setSaving(true);
+    try {
+      await fetch(`${API}/budgets`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ budgets: out }),
+      });
+      setBudgets(out);
+      setShowModal(false);
+    } finally {
+      setSaving(false);
+    }
   };
 
-  const Chart = ({
-    data,
-  }: {
-    data: { category: string; code: string; budget: number; spent: number }[];
-  }) => {
-    const width = 900;
-    const height = 360;
-    const margin = { top: 16, right: 16, bottom: 80, left: 64 };
-    const innerW = width - margin.left - margin.right;
-    const innerH = height - margin.top - margin.bottom;
+  // ---------- CSV Export ----------
+  const exportCsv = () => {
+    const headers = [
+      "Category",
+      "Code",
+      "Budget",
+      "MTD_Spent",
+      "Variance",
+      "Percent_Used",
+    ];
+    const rows = budgetedCategories.map((c) => {
+      const bud = budgets[c.code] || 0;
+      const spent = mtdRowMap[c.code]?.spent || 0;
+      const variance = bud - spent;
+      const pct = bud > 0 ? (spent / bud) * 100 : 0;
+      return [
+        c.name,
+        c.code,
+        bud.toFixed(2),
+        spent.toFixed(2),
+        variance.toFixed(2),
+        pct.toFixed(1),
+      ];
+    });
+    const csv = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "budgets_mtd.csv";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
 
-    const maxVal =
-      data.length > 0
-        ? Math.max(...data.flatMap((d) => [d.budget, d.spent]))
-        : 0;
-    const yScale = (v: number) => (maxVal <= 0 ? 0 : (v / maxVal) * innerH);
-
-    const groupWidth = data.length > 0 ? innerW / data.length : innerW;
-    const barGap = 10;
-    const singleBarWidth = Math.max(8, (groupWidth - barGap) / 2);
-
+  // ---------- Progress bar ----------
+  const Progress = ({ value, max }: { value: number; max: number }) => {
+    const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
     return (
-      <svg
-        width="100%"
-        viewBox={`0 0 ${width} ${height}`}
-        role="img"
-        aria-label="Budget vs MTD chart"
+      <div
+        style={{
+          background: "#eee",
+          borderRadius: 999,
+          height: 8,
+          width: "100%",
+        }}
       >
-        <g transform={`translate(${margin.left},${margin.top})`}>
-          {[0, 0.25, 0.5, 0.75, 1].map((t, i) => {
-            const val = maxVal * t;
-            const y = innerH - yScale(val);
-            return (
-              <g key={i}>
-                <line x1={0} x2={innerW} y1={y} y2={y} stroke="#eee" />
-                <text
-                  x={-8}
-                  y={y}
-                  textAnchor="end"
-                  dominantBaseline="middle"
-                  fontSize={11}
-                  fill="#666"
-                >
-                  ${val.toFixed(0)}
-                </text>
-              </g>
-            );
-          })}
-          {data.map((d, i) => {
-            const x0 = i * groupWidth;
-            const spentH = yScale(d.spent);
-            const budH = yScale(d.budget);
-            return (
-              <g key={d.code} transform={`translate(${x0},0)`}>
-                <rect
-                  x={0}
-                  y={innerH - budH}
-                  width={singleBarWidth}
-                  height={budH}
-                  fill="#7aa2ff"
-                  rx={4}
-                />
-                <rect
-                  x={singleBarWidth + barGap}
-                  y={innerH - spentH}
-                  width={singleBarWidth}
-                  height={spentH}
-                  fill="#ff8a7a"
-                  rx={4}
-                />
-                <text
-                  x={groupWidth / 2}
-                  y={innerH + 16}
-                  textAnchor="middle"
-                  fontSize={11}
-                >
-                  {d.category}
-                </text>
-                <text
-                  x={singleBarWidth / 2}
-                  y={innerH - budH - 6}
-                  textAnchor="middle"
-                  fontSize={10}
-                  fill="#333"
-                >
-                  ${d.budget.toFixed(0)}
-                </text>
-                <text
-                  x={singleBarWidth + barGap + singleBarWidth / 2}
-                  y={innerH - spentH - 6}
-                  textAnchor="middle"
-                  fontSize={10}
-                  fill="#333"
-                >
-                  ${d.spent.toFixed(0)}
-                </text>
-              </g>
-            );
-          })}
-          <line x1={0} x2={innerW} y1={innerH} y2={innerH} stroke="#ccc" />
-        </g>
-        <g transform={`translate(${margin.left},${margin.top - 4})`}>
-          <rect x={0} y={-12} width={12} height={12} fill="#7aa2ff" rx={2} />
-          <text x={16} y={-2} fontSize={12}>
-            Budget
-          </text>
-          <rect x={72} y={-12} width={12} height={12} fill="#ff8a7a" rx={2} />
-          <text x={88} y={-2} fontSize={12}>
-            MTD
-          </text>
-        </g>
-      </svg>
+        <div
+          style={{
+            width: `${pct}%`,
+            height: 8,
+            borderRadius: 999,
+            background: pct > 100 ? "crimson" : "#6aa84f",
+          }}
+        />
+      </div>
     );
   };
 
@@ -286,12 +246,15 @@ export default function BudgetPage() {
         </button>
       ) : (
         <>
-          {(preloading || loadingCategories) && <div>Loading…</div>}
+          {(preloading || loadingCategories || loadingBudgets) && (
+            <div>Loading…</div>
+          )}
 
           {bundle &&
             allCategories.length > 0 &&
             !preloading &&
-            !loadingCategories && (
+            !loadingCategories &&
+            !loadingBudgets && (
               <>
                 {/* KPIs */}
                 <div
@@ -330,20 +293,33 @@ export default function BudgetPage() {
                     </div>
                   </div>
 
-                  <button
-                    onClick={openBudgetModal}
-                    style={{
-                      marginLeft: "auto",
-                      padding: "8px 12px",
-                      borderRadius: 8,
-                      border: "1px solid #ccc",
-                      background: "#111",
-                      color: "#fff",
-                      cursor: "pointer",
-                    }}
-                  >
-                    Edit Budgets
-                  </button>
+                  <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+                    <button
+                      onClick={openBudgetModal}
+                      style={{
+                        padding: "8px 12px",
+                        borderRadius: 8,
+                        border: "1px solid #ccc",
+                        background: "#111",
+                        color: "#fff",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Edit Budgets
+                    </button>
+                    <button
+                      onClick={exportCsv}
+                      style={{
+                        padding: "8px 12px",
+                        borderRadius: 8,
+                        border: "1px solid #ccc",
+                        background: "#fff",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Export CSV
+                    </button>
+                  </div>
                 </div>
 
                 {/* ONLY budgeted categories list */}
@@ -394,20 +370,35 @@ export default function BudgetPage() {
                         >
                           Variance
                         </th>
+                        <th
+                          style={{
+                            textAlign: "right",
+                            borderBottom: "1px solid #ccc",
+                            padding: "6px 4px",
+                          }}
+                        >
+                          % Used
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
                       {budgetedCategories.map((c) => {
-                        const mtdSpent = mtdRowMap[c.code]?.spent || 0;
+                        const spent = mtdRowMap[c.code]?.spent || 0;
                         const b = budgets[c.code]!;
-                        const variance = b - mtdSpent;
+                        const variance = b - spent;
+                        const pct = b > 0 ? (spent / b) * 100 : 0;
                         return (
                           <tr key={c.code}>
-                            <td style={{ padding: "6px 4px" }}>{c.name}</td>
+                            <td style={{ padding: "6px 4px", minWidth: 180 }}>
+                              <div style={{ fontWeight: 600 }}>{c.name}</div>
+                              <div style={{ marginTop: 6, width: 240 }}>
+                                <Progress value={spent} max={b} />
+                              </div>
+                            </td>
                             <td
                               style={{ padding: "6px 4px", textAlign: "right" }}
                             >
-                              ${mtdSpent.toFixed(2)}
+                              ${spent.toFixed(2)}
                             </td>
                             <td
                               style={{ padding: "6px 4px", textAlign: "right" }}
@@ -419,9 +410,19 @@ export default function BudgetPage() {
                                 padding: "6px 4px",
                                 textAlign: "right",
                                 color: variance >= 0 ? "green" : "crimson",
+                                fontWeight: 600,
                               }}
                             >
                               ${variance.toFixed(2)}
+                            </td>
+                            <td
+                              style={{
+                                padding: "6px 4px",
+                                textAlign: "right",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {pct.toFixed(1)}%
                             </td>
                           </tr>
                         );
@@ -429,7 +430,7 @@ export default function BudgetPage() {
                       {budgetedCategories.length === 0 && (
                         <tr>
                           <td
-                            colSpan={4}
+                            colSpan={5}
                             style={{ padding: "8px 4px", color: "#666" }}
                           >
                             No categories have budgets yet. Click{" "}
@@ -444,13 +445,7 @@ export default function BudgetPage() {
                 {/* Chart for budgeted categories only */}
                 <div style={{ marginTop: 8 }}>
                   <h4>Budget vs MTD (Budgeted Categories Only)</h4>
-                  {chartData.length > 0 ? (
-                    <Chart data={chartData} />
-                  ) : (
-                    <div style={{ color: "#666" }}>
-                      Assign budgets to see the chart.
-                    </div>
-                  )}
+                  <Chart data={chartData} />
                 </div>
               </>
             )}
@@ -527,7 +522,7 @@ export default function BudgetPage() {
                   <th
                     style={{
                       textAlign: "right",
-                      borderBottom: "1px solid " + "#eee",
+                      borderBottom: "1px solid #eee",
                       padding: "6px 4px",
                     }}
                   >
@@ -590,21 +585,136 @@ export default function BudgetPage() {
               </button>
               <button
                 onClick={saveBudgets}
+                disabled={saving}
                 style={{
                   padding: "8px 12px",
                   borderRadius: 8,
                   border: "1px solid #0a0",
-                  background: "#0a0",
+                  background: saving ? "#6c6" : "#0a0",
                   color: "#fff",
                   cursor: "pointer",
                 }}
               >
-                Save Budgets
+                {saving ? "Saving…" : "Save Budgets"}
               </button>
             </div>
           </div>
         </div>
       )}
     </>
+  );
+}
+
+/* ---------- Inline Chart Component (unchanged) ---------- */
+function Chart({
+  data,
+}: {
+  data: { category: string; code: string; budget: number; spent: number }[];
+}) {
+  const width = 900;
+  const height = 360;
+  const margin = { top: 16, right: 16, bottom: 80, left: 64 };
+  const innerW = width - margin.left - margin.right;
+  const innerH = height - margin.top - margin.bottom;
+
+  const maxVal =
+    data.length > 0 ? Math.max(...data.flatMap((d) => [d.budget, d.spent])) : 0;
+  const yScale = (v: number) => (maxVal <= 0 ? 0 : (v / maxVal) * innerH);
+
+  const groupWidth = data.length > 0 ? innerW / data.length : innerW;
+  const barGap = 10;
+  const singleBarWidth = Math.max(8, (groupWidth - barGap) / 2);
+
+  return (
+    <svg
+      width="100%"
+      viewBox={`0 0 ${width} ${height}`}
+      role="img"
+      aria-label="Budget vs MTD chart"
+    >
+      <g transform={`translate(${margin.left},${margin.top})`}>
+        {[0, 0.25, 0.5, 0.75, 1].map((t, i) => {
+          const val = maxVal * t;
+          const y = innerH - yScale(val);
+          return (
+            <g key={i}>
+              <line x1={0} x2={innerW} y1={y} y2={y} stroke="#eee" />
+              <text
+                x={-8}
+                y={y}
+                textAnchor="end"
+                dominantBaseline="middle"
+                fontSize={11}
+                fill="#666"
+              >
+                ${val.toFixed(0)}
+              </text>
+            </g>
+          );
+        })}
+        {data.map((d, i) => {
+          const x0 = i * groupWidth;
+          const spentH = yScale(d.spent);
+          const budH = yScale(d.budget);
+          return (
+            <g key={d.code} transform={`translate(${x0},0)`}>
+              <rect
+                x={0}
+                y={innerH - budH}
+                width={singleBarWidth}
+                height={budH}
+                fill="#7aa2ff"
+                rx={4}
+              />
+              <rect
+                x={singleBarWidth + barGap}
+                y={innerH - spentH}
+                width={singleBarWidth}
+                height={spentH}
+                fill="#ff8a7a"
+                rx={4}
+              />
+              <text
+                x={groupWidth / 2}
+                y={innerH + 16}
+                textAnchor="middle"
+                fontSize={11}
+              >
+                {d.category}
+              </text>
+              <text
+                x={singleBarWidth / 2}
+                y={innerH - budH - 6}
+                textAnchor="middle"
+                fontSize={10}
+                fill="#333"
+              >
+                ${d.budget.toFixed(0)}
+              </text>
+              <text
+                x={singleBarWidth + barGap + singleBarWidth / 2}
+                y={innerH - spentH - 6}
+                textAnchor="middle"
+                fontSize={10}
+                fill="#333"
+              >
+                ${d.spent.toFixed(0)}
+              </text>
+            </g>
+          );
+        })}
+        <line x1={0} x2={innerW} y1={innerH} y2={innerH} stroke="#ccc" />
+      </g>
+      <g transform={`translate(${margin.left},${margin.top - 4})`}>
+        <rect x={0} y={-12} width={12} height={12} fill="#7aa2ff" rx={2} />
+        <text x={16} y={-2} fontSize={12}>
+          Budget
+        </text>
+        <rect x={72} y={-12} width={12} height={12} fill="#ff8a7a" rx={2} />
+        <text x={88} y={-2} fontSize={12}>
+          MTD
+        </text>
+      </g>
+    </svg>
   );
 }

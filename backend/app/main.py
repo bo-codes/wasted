@@ -33,6 +33,7 @@ Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
+        # Access token storage
         conn.execute("""
         CREATE TABLE IF NOT EXISTS secrets (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -40,6 +41,12 @@ def init_db():
             item_id TEXT,
             institution_name TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        # Budgets keyed by PLAID category code (e.g., FOOD_AND_DRINK)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS budgets (
+            code TEXT PRIMARY KEY,
+            amount REAL NOT NULL CHECK(amount >= 0)
         )""")
         conn.commit()
 
@@ -105,7 +112,6 @@ _SMALL_WORDS = {"and","or","of","the","in","on","to","for","a","an","at","by","f
 def pretty_category(code: str) -> str:
     """
     Convert PLAID_CATEGORY_CODE like 'RENT_AND_UTILITIES' -> 'Rent and Utilities'
-    Keeps short conjunctions/prepositions lowercase unless first word.
     """
     if not code:
         return "Uncategorized"
@@ -119,7 +125,7 @@ def pretty_category(code: str) -> str:
             words.append(w.capitalize())
     return " ".join(words)
 
-# -------------------- Endpoints --------------------
+# -------------------- Plaid Link --------------------
 @app.post("/create_link_token", response_model=LinkToken)
 async def create_link_token():
     async with httpx.AsyncClient() as client:
@@ -242,7 +248,7 @@ def _bundle_for_ranges(txns: List[Dict[str, Any]], ranges: List[RangeKey], exclu
             "name": t.get("name"),
             "amount": float(t.get("amount", 0)),
             "pending": bool(t.get("pending", False)),
-            "code": code,                  # canonical code
+            "code": code,                          # canonical code
             "name_pretty": pretty_category(code),  # display name
         })
 
@@ -285,7 +291,7 @@ def _bundle_for_ranges(txns: List[Dict[str, Any]], ranges: List[RangeKey], exclu
     }
     return result
 
-# -------------------- Quick endpoints kept --------------------
+# -------------------- Spending endpoints --------------------
 @app.get("/spending")
 async def spending(range: str = "7d"):
     data = load_access_token()
@@ -362,7 +368,7 @@ async def spending_bundle(window_days: int = 90, exclude_pending: bool = True):
     bundle = _bundle_for_ranges(txns, ["7d", "14d", "30d", "mtd"], exclude_pending=exclude_pending)
     return bundle
 
-# -------------------- NEW: Full PFC categories with pretty names --------------------
+# -------------------- PFC categories --------------------
 PFC_CSV_URL = "https://plaid.com/documents/transactions-personal-finance-category-taxonomy.csv"
 _PFC_CACHE = {"ts": 0.0, "primary_rows": []}
 _PFC_TTL_SECONDS = 24 * 60 * 60  # 1 day
@@ -384,13 +390,13 @@ async def _load_pfc_categories(force: bool = False):
         if p:
             rows.append({"primary": p, "detailed": d, "description": desc})
     _PFC_CACHE["primary_rows"] = rows
-    _PFC_CACHE["ts"] = now
+    _PFC_CACHE["ts"] = time.time()
 
 @app.get("/categories/pfc")
 async def categories_pfc(level: str = "primary", refresh: bool = False):
     """
-    level=primary  -> [{"code":"FOOD_AND_DRINK","name":"Food and Drink"}, ...] (unique primary)
-    level=detailed -> [{"primary_code":"FOOD_AND_DRINK","primary_name":"Food and Drink","code":"FOOD_AND_DRINK_GROCERIES","name":"Food and Drink Groceries","description":"..."}, ...]
+    level=primary  -> [{"code":"FOOD_AND_DRINK","name":"Food and Drink"}, ...]
+    level=detailed -> [{"primary_code":...,"primary_name":...,"code":...,"name":...,"description":...}, ...]
     """
     await _load_pfc_categories(force=bool(refresh))
     rows = _PFC_CACHE["primary_rows"]
@@ -422,3 +428,27 @@ async def categories_pfc(level: str = "primary", refresh: bool = False):
         return {"level": "detailed", "categories": out}
     else:
         raise HTTPException(400, "level must be 'primary' or 'detailed'")
+
+# -------------------- NEW: Budgets API (server-side persistence) --------------------
+class BudgetsIn(BaseModel):
+    budgets: Dict[str, float]  # { "FOOD_AND_DRINK": 450.0, ... }
+
+@app.get("/budgets")
+def get_budgets():
+    with db() as conn:
+        cur = conn.execute("SELECT code, amount FROM budgets")
+        rows = cur.fetchall()
+    out = {code: float(amount) for (code, amount) in rows}
+    return {"budgets": out}
+
+@app.put("/budgets")
+def put_budgets(data: BudgetsIn):
+    # Replace entire budget map with provided values
+    with db() as conn:
+        conn.execute("DELETE FROM budgets")
+        for code, amount in data.budgets.items():
+            if amount is None or amount < 0:
+                continue
+            conn.execute("INSERT OR REPLACE INTO budgets (code, amount) VALUES (?, ?)", (code, float(amount)))
+        conn.commit()
+    return {"ok": True}
